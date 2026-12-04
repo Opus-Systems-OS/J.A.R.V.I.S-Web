@@ -163,19 +163,29 @@ pub fn fish(settings: &CreditSettings, credit: std::result::Result<&Value, Strin
     out
 }
 
-/// GET `path_and_query` on the API with this site's key; the body, or a
-/// one-line reason (the API's own error message when it sent one).
-async fn api_get(
+/// `method path_and_query` on the API with the owner's key (and `body` as
+/// JSON when given); the body, or a one-line reason (the API's own error
+/// message when it sent one). Also `/mcp`'s way to the fleet.
+pub(crate) async fn api_call(
     state: &AppState,
     request_id: &str,
+    method: reqwest::Method,
     path_and_query: &str,
+    body: Option<&Value>,
 ) -> std::result::Result<Value, String> {
-    let res = state
+    let mut req = state
         .http
-        .get(format!("{}{}", state.config.api_url, path_and_query))
+        .request(
+            method,
+            format!("{}{}", state.config.api_url, path_and_query),
+        )
         .bearer_auth(state.config.owner().api_key.expose_secret())
         .header(REQUEST_ID, request_id)
-        .timeout(UPSTREAM_TIMEOUT)
+        .timeout(UPSTREAM_TIMEOUT);
+    if let Some(body) = body {
+        req = req.json(body);
+    }
+    let res = req
         .send()
         .await
         .map_err(|_| "could not reach the Opus Systems OS API".to_owned())?;
@@ -188,6 +198,21 @@ async fn api_get(
         .as_str()
         .map(str::to_owned)
         .unwrap_or_else(|| format!("the API answered {}", status.as_u16())))
+}
+
+async fn api_get(
+    state: &AppState,
+    request_id: &str,
+    path_and_query: &str,
+) -> std::result::Result<Value, String> {
+    api_call(
+        state,
+        request_id,
+        reqwest::Method::GET,
+        path_and_query,
+        None,
+    )
+    .await
 }
 
 async fn read(state: &AppState, request_id: &str) -> Result<Credits> {

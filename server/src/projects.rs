@@ -151,7 +151,7 @@ pub fn keep_repos(login: &str, page: &Value) -> Vec<Repo> {
         .collect()
 }
 
-async fn listing(state: &AppState, p: &Profile) -> Result<Github> {
+pub async fn listing(state: &AppState, p: &Profile) -> Result<Github> {
     if let Some((at, g)) = state
         .intel
         .projects
@@ -221,7 +221,7 @@ pub async fn list(
 }
 
 /// The repo, if it is one of this profile's.
-async fn repo(state: &AppState, p: &Profile, owner: &str, name: &str) -> Result<Repo> {
+pub async fn repo(state: &AppState, p: &Profile, owner: &str, name: &str) -> Result<Repo> {
     listing(state, p)
         .await?
         .repos
@@ -265,7 +265,7 @@ pub fn models_in(tree: &Tree) -> Vec<TreeFile> {
         .collect()
 }
 
-async fn tree_of(state: &AppState, p: &Profile, r: &Repo) -> Result<Tree> {
+pub async fn tree_of(state: &AppState, p: &Profile, r: &Repo) -> Result<Tree> {
     let key = format!("{}:{}/{}", p.id, r.owner, r.name).to_lowercase();
     if let Some((at, t)) = state.intel.projects.trees.lock().expect("trees").get(&key) {
         if at.elapsed() < TTL {
@@ -343,40 +343,7 @@ pub async fn file(
     Path((owner, name)): Path<(String, String)>,
     Query(q): Query<FileQuery>,
 ) -> Result<Response> {
-    let r = repo(&state, &p, &owner, &name).await?;
-    let listed = tree_of(&state, &p, &r).await?;
-    if !listed
-        .files
-        .iter()
-        .any(|f| f.path == q.path && f.size <= MAX_FILE_BYTES)
-    {
-        return Err(Error::NotFound);
-    }
-    let path: Vec<String> = q.path.split('/').map(urlencoding).collect();
-    let url = format!(
-        "{API}/repos/{}/{}/contents/{}?ref={}",
-        r.owner,
-        r.name,
-        path.join("/"),
-        urlencoding(&r.default_branch)
-    );
-    let res = request(&state, reqwest::Method::GET, &url, token(&p)?)
-        .header(header::ACCEPT, "application/vnd.github.raw")
-        .send()
-        .await
-        .map_err(|_| upstream("unreachable"))?;
-    if !res.status().is_success() {
-        return Err(upstream(&format!("HTTP {}", res.status().as_u16())));
-    }
-    let mut body = Vec::new();
-    let mut stream = res.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| upstream("read failed"))?;
-        if (body.len() + chunk.len()) as u64 > MAX_FILE_BYTES {
-            return Err(upstream("too large"));
-        }
-        body.extend_from_slice(&chunk);
-    }
+    let body = read(&state, &p, &owner, &name, &q.path).await?;
     let mut res = body.into_response();
     let h = res.headers_mut();
     h.insert(
@@ -396,6 +363,51 @@ pub async fn file(
         HeaderValue::from_static("private, max-age=300"),
     );
     Ok(res)
+}
+
+/// One file the repo's tree lists, up to `MAX_FILE_BYTES`, as bytes.
+pub async fn read(
+    state: &AppState,
+    p: &Profile,
+    owner: &str,
+    name: &str,
+    file: &str,
+) -> Result<Vec<u8>> {
+    let r = repo(state, p, owner, name).await?;
+    let listed = tree_of(state, p, &r).await?;
+    if !listed
+        .files
+        .iter()
+        .any(|f| f.path == file && f.size <= MAX_FILE_BYTES)
+    {
+        return Err(Error::NotFound);
+    }
+    let path: Vec<String> = file.split('/').map(urlencoding).collect();
+    let url = format!(
+        "{API}/repos/{}/{}/contents/{}?ref={}",
+        r.owner,
+        r.name,
+        path.join("/"),
+        urlencoding(&r.default_branch)
+    );
+    let res = request(state, reqwest::Method::GET, &url, token(p)?)
+        .header(header::ACCEPT, "application/vnd.github.raw")
+        .send()
+        .await
+        .map_err(|_| upstream("unreachable"))?;
+    if !res.status().is_success() {
+        return Err(upstream(&format!("HTTP {}", res.status().as_u16())));
+    }
+    let mut body = Vec::new();
+    let mut stream = res.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| upstream("read failed"))?;
+        if (body.len() + chunk.len()) as u64 > MAX_FILE_BYTES {
+            return Err(upstream("too large"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// A path inside a repo: relative, no empty, `.`, `..` or `.git` segments,
@@ -544,6 +556,17 @@ pub async fn write_file(
     body: std::result::Result<Json<WriteFile>, JsonRejection>,
 ) -> Result<Json<Value>> {
     let Json(req) = body.map_err(|e| Error::InvalidRequest(e.body_text()))?;
+    write(&state, &p, &owner, &name, req).await.map(Json)
+}
+
+/// Create or replace one text file, as one commit on the default branch.
+pub async fn write(
+    state: &AppState,
+    p: &Profile,
+    owner: &str,
+    name: &str,
+    req: WriteFile,
+) -> Result<Value> {
     if !path_ok(&req.path) {
         return Err(Error::InvalidRequest("path: a file inside the repo".into()));
     }
@@ -554,13 +577,13 @@ pub async fn write_file(
         )));
     }
     let message = message(&req.message, format!("Update {} (from Jarvis)", req.path))?;
-    let r = repo(&state, &p, &owner, &name).await?;
-    let parent = head(&state, token(&p)?, &r).await?;
+    let r = repo(state, p, owner, name).await?;
+    let parent = head(state, token(p)?, &r).await?;
     let entry = serde_json::json!({
         "path": req.path, "mode": "100644", "type": "blob", "content": req.content,
     });
-    let sha = commit(&state, &p, &r, parent, &message, vec![entry]).await?;
-    Ok(Json(serde_json::json!({ "path": req.path, "commit": sha })))
+    let sha = commit(state, p, &r, parent, &message, vec![entry]).await?;
+    Ok(serde_json::json!({ "path": req.path, "commit": sha }))
 }
 
 #[derive(Deserialize)]

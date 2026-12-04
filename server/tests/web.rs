@@ -234,6 +234,7 @@ async fn harness_with(tweak: impl FnOnce(&mut Config)) -> Harness {
         session_idle_minutes: 120,
         public_origin: "https://jarvis.example".into(),
         aisstream_key: None,
+        mcp_token: None,
     };
     tweak(&mut config);
     let db = Db::in_memory().unwrap();
@@ -1921,4 +1922,133 @@ mod passkeys {
         .await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     }
+}
+
+const MCP_TOKEN: &str = "mcp-test-token-0123456789abcdef0123456789";
+
+fn mcp(token: Option<&str>, body: Value) -> Request<Body> {
+    let mut b = Request::builder()
+        .method(Method::POST)
+        .uri("/mcp")
+        .header(header::HOST, "jarvis.example")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header("mcp-protocol-version", "2025-06-18");
+    if let Some(t) = token {
+        b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    b.body(Body::from(body.to_string())).unwrap()
+}
+
+/// A `tools/call`'s text result, parsed as JSON.
+async fn mcp_call(h: &Harness, tool: &str, args: Value) -> Value {
+    let r = send(
+        h,
+        mcp(
+            Some(MCP_TOKEN),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                   "params": {"name": tool, "arguments": args}}),
+        ),
+    )
+    .await;
+    assert_eq!(
+        r.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+    let res = r.json();
+    assert_eq!(res["result"]["isError"], false, "{res}");
+    serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn mcp_is_not_served_without_a_token_configured() {
+    let h = harness().await;
+    let r = send(
+        &h,
+        mcp(
+            Some(MCP_TOKEN),
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        ),
+    )
+    .await;
+    assert_ne!(r.status, StatusCode::OK);
+    assert!(!String::from_utf8_lossy(&r.body).contains("add_reminder"));
+}
+
+#[tokio::test]
+async fn mcp_needs_the_bearer_token() {
+    let h = harness_with(|c| c.mcp_token = Some(MCP_TOKEN.to_owned().into())).await;
+    let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+    for token in [None, Some("wrong"), Some(&MCP_TOKEN[..MCP_TOKEN.len() - 1])] {
+        let r = send(&h, mcp(token, list.clone())).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{token:?}");
+    }
+    // An unlocked browser cookie is not a way in either.
+    let cookie = unlock(&h).await;
+    let mut req = mcp(None, list.clone());
+    req.headers_mut()
+        .insert(header::COOKIE, cookie.parse().unwrap());
+    assert_eq!(send(&h, req).await.status, StatusCode::UNAUTHORIZED);
+
+    let r = send(&h, mcp(Some(MCP_TOKEN), list)).await;
+    assert_eq!(
+        r.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+    let tools = r.json()["result"]["tools"].as_array().unwrap().len();
+    assert_eq!(tools, 15);
+}
+
+#[tokio::test]
+async fn mcp_reminders_and_notes_are_the_owners() {
+    let h = harness_with(|c| c.mcp_token = Some(MCP_TOKEN.to_owned().into())).await;
+    let at = time::OffsetDateTime::now_utc() + time::Duration::hours(2);
+    let at = at
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let r = mcp_call(
+        &h,
+        "add_reminder",
+        json!({"text": "call the bank", "at": at}),
+    )
+    .await;
+    let id = r["id"].as_i64().unwrap();
+    assert_eq!(h.db.pending_reminders("walker").unwrap().len(), 1);
+    assert!(h.db.pending_reminders("powers").unwrap().is_empty());
+    let listed = mcp_call(&h, "list_reminders", json!({})).await;
+    assert_eq!(listed["reminders"][0]["text"], "call the bank");
+    mcp_call(&h, "cancel_reminder", json!({"id": id})).await;
+    assert!(h.db.pending_reminders("walker").unwrap().is_empty());
+
+    let n = mcp_call(
+        &h,
+        "add_note",
+        json!({"text": "ship the site", "kind": "task"}),
+    )
+    .await;
+    assert_eq!(n["kind"], "task");
+    mcp_call(&h, "close_note", json!({"id": n["id"]})).await;
+    assert!(h.db.open_notes("walker").unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn mcp_starts_fleet_sessions_with_the_owners_key() {
+    let h = harness_with(|c| c.mcp_token = Some(MCP_TOKEN.to_owned().into())).await;
+    mcp_call(
+        &h,
+        "start_session",
+        json!({"agent_slug": "blueweb-client", "task": "build a landing page"}),
+    )
+    .await;
+    let seen = h.seen.lock().unwrap().clone();
+    let (method, path, auth, body) = seen.last().unwrap();
+    assert_eq!((method.as_str(), path.as_str()), ("POST", "/v1/sessions"));
+    assert_eq!(auth, &format!("Bearer {WEB_KEY}"));
+    let body: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(body["client"], "duet");
+    assert_eq!(body["agent_slug"], "blueweb-client");
 }
