@@ -20,6 +20,7 @@ pub mod honey;
 pub mod intel;
 pub mod layers;
 pub mod local;
+pub mod mcp;
 pub mod mic;
 pub mod passkey;
 pub mod projects;
@@ -244,6 +245,17 @@ pub fn app(state: AppState) -> Router {
         ))
         .with_state(state.clone());
 
+    // Claude Duet's MCP server: a bearer token, not the cookie, so it sits
+    // outside the cookie, x-jarvis and same-site gates (an outside client has
+    // none of them) but inside the honeypot, request id and headers below.
+    let api = match &state.config.mcp_token {
+        Some(token) => api.merge(
+            Router::new()
+                .nest_service("/mcp", mcp::service(state.clone()))
+                .route_layer(from_fn_with_state(token.clone(), mcp::require_bearer)),
+        ),
+        None => api,
+    };
     let router = match &state.config.static_dir {
         Some(dir) => api.merge(static_site(dir)),
         None => api,

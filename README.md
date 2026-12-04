@@ -40,6 +40,18 @@ browser ──> jarvis-web (droplet) ──/bff, own osk_ key──> api.opustow
 - **Nothing from another site.** `/auth`, `/web` and `/bff` refuse any
   request a browser marks `Sec-Fetch-Site: cross-site` or `same-site`, reads
   included, on top of the cookie's SameSite=Strict and the `x-jarvis` header.
+- **`/mcp` is the one door with a token instead of the cookie.** A remote
+  MCP server (Streamable HTTP) for Claude Duet at
+  `https://jarvis.opustower.dev/mcp`, served only when `MCP_TOKEN_FILE` (a
+  0400 Docker secret, at least 32 characters: `openssl rand -hex 32`) is set;
+  callers send `Authorization: Bearer <token>`, compared in constant time.
+  It acts as Mr. Walker with his key and a closed list of tools
+  (`server/src/mcp.rs`, pinned by a test): fleet sessions (`list_agents`,
+  `start_session`, `get_session`, `send_message`, `interrupt_session`,
+  tagged `client: "duet"`), reminders, notes and tasks, and his Projects'
+  files. Whoever holds the token can start `blueweb-client` (GitHub and
+  Cloudflare credentials, $10 cap a session) and commit to his repos:
+  rotate it by replacing the file and restarting.
 - **An agent's file never renders here.** `/bff/v1/files/*/content` always
   goes out as an attachment under `Content-Security-Policy: sandbox`.
 - **The honeypot bans until you lift it.** Trap paths (`/.env`, `/wp-*`,

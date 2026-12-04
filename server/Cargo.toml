@@ -43,6 +43,10 @@ flate2 = "1"
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
 p256 = { version = "0.14.0", features = ["ecdsa", "pkcs8"] }
 base64 = "0.23.1"
+# `/mcp` for Claude Duet: the same MCP stack as Iron-Fleet's mcp-fleet.
+rmcp = { version = "3", features = ["schemars", "transport-streamable-http-server"] }
+schemars = "1"
+subtle = "2"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

@@ -60,6 +60,9 @@ pub struct Config {
     pub public_origin: String,
     /// AISStream key for the Intel ship layer; without it the layer says so.
     pub aisstream_key: Option<SecretString>,
+    /// Bearer token for `/mcp` (Claude Duet), from `MCP_TOKEN_FILE`. Unset:
+    /// `/mcp` is not served at all.
+    pub mcp_token: Option<SecretString>,
 }
 
 impl std::fmt::Debug for Config {
@@ -149,6 +152,18 @@ fn key_from(
     Ok(Some(SecretString::from(key.to_owned())))
 }
 
+/// `/mcp` acts as the owner with nothing but this token, so a short one is
+/// refused rather than served (`openssl rand -hex 32`).
+fn mcp_token(token: Option<SecretString>) -> Result<Option<SecretString>> {
+    use secrecy::ExposeSecret;
+    match token {
+        Some(t) if t.expose_secret().len() < 32 => Err(Error::Config(
+            "MCP_TOKEN_FILE must hold at least 32 characters (openssl rand -hex 32)".to_owned(),
+        )),
+        t => Ok(t),
+    }
+}
+
 fn argon2_hash(name: &str, value: String) -> Result<String> {
     if value.starts_with("$argon2id$") {
         Ok(value)
@@ -217,6 +232,7 @@ impl Config {
                 .trim_end_matches('/')
                 .to_owned(),
             aisstream_key: api_key("AISSTREAM_API_KEY")?,
+            mcp_token: mcp_token(api_key("MCP_TOKEN")?)?,
         })
     }
 }

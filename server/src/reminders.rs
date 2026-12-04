@@ -44,7 +44,7 @@ pub struct Reminders {
     pub reminders: Vec<ReminderOut>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NewReminder {
     pub text: String,
@@ -89,7 +89,7 @@ pub struct Notes {
     pub notes: Vec<NoteOut>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NewNote {
     pub text: String,
@@ -202,15 +202,19 @@ pub async fn list(
     State(state): State<AppState>,
     Extension(profile): Extension<Profile>,
 ) -> Result<Json<Reminders>> {
+    pending(&state, &profile).map(Json)
+}
+
+pub fn pending(state: &AppState, profile: &Profile) -> Result<Reminders> {
     let now = crate::db::now();
-    Ok(Json(Reminders {
+    Ok(Reminders {
         reminders: state
             .db
             .pending_reminders(&profile.id)?
             .iter()
             .map(|r| out(r, now))
             .collect(),
-    }))
+    })
 }
 
 pub async fn create(
@@ -219,6 +223,11 @@ pub async fn create(
     body: std::result::Result<Json<NewReminder>, JsonRejection>,
 ) -> Result<Json<ReminderOut>> {
     let Json(req) = body.map_err(|e| Error::InvalidRequest(e.body_text()))?;
+    add(&state, &profile, req).map(Json)
+}
+
+/// Check and store a new reminder.
+pub fn add(state: &AppState, profile: &Profile, req: NewReminder) -> Result<ReminderOut> {
     let now = crate::db::now();
     let due_at = validate(&req, now)?;
     let repeat = repeat_of(&req)?;
@@ -237,7 +246,7 @@ pub async fn create(
         "reminder set"
     );
     let (recur, wall) = repeat.unzip();
-    Ok(Json(out(
+    Ok(out(
         &Reminder {
             id,
             text,
@@ -247,7 +256,7 @@ pub async fn create(
             wall,
         },
         now,
-    )))
+    ))
 }
 
 pub async fn cancel(
@@ -255,7 +264,7 @@ pub async fn cancel(
     Extension(profile): Extension<Profile>,
     Path(id): Path<i64>,
 ) -> Result<Json<serde_json::Value>> {
-    close(&state, &profile, id, false)
+    close(&state, &profile, id, false).map(Json)
 }
 
 /// Spoken: a one-off closes, a recurring one moves on to `next_at`.
@@ -267,7 +276,7 @@ pub async fn delivered(
 ) -> Result<Json<serde_json::Value>> {
     let Json(req) = body.map_err(|e| Error::InvalidRequest(e.body_text()))?;
     if state.db.reminder_recurs(&profile.id, id)? != Some(true) {
-        return close(&state, &profile, id, true);
+        return close(&state, &profile, id, true).map(Json);
     }
     let next_at = req
         .next_at
@@ -324,14 +333,18 @@ pub async fn notes(
     State(state): State<AppState>,
     Extension(profile): Extension<Profile>,
 ) -> Result<Json<Notes>> {
-    Ok(Json(Notes {
+    open_notes(&state, &profile).map(Json)
+}
+
+pub fn open_notes(state: &AppState, profile: &Profile) -> Result<Notes> {
+    Ok(Notes {
         notes: state
             .db
             .open_notes(&profile.id)?
             .iter()
             .map(note_out)
             .collect(),
-    }))
+    })
 }
 
 pub async fn add_note(
@@ -340,6 +353,11 @@ pub async fn add_note(
     body: std::result::Result<Json<NewNote>, JsonRejection>,
 ) -> Result<Json<NoteOut>> {
     let Json(req) = body.map_err(|e| Error::InvalidRequest(e.body_text()))?;
+    take_note(&state, &profile, req).map(Json)
+}
+
+/// Check and store a note or task.
+pub fn take_note(state: &AppState, profile: &Profile, req: NewNote) -> Result<NoteOut> {
     let text = check_text(&req.text)?.to_owned();
     let kind = req.kind.as_deref().unwrap_or("note");
     if !matches!(kind, "note" | "task") {
@@ -347,12 +365,12 @@ pub async fn add_note(
     }
     let id = state.db.add_note(&profile.id, kind, &text)?;
     tracing::info!(id, kind, "note taken");
-    Ok(Json(note_out(&Note {
+    Ok(note_out(&Note {
         id,
         kind: kind.to_owned(),
         text,
         created_at: crate::db::now(),
-    })))
+    }))
 }
 
 pub async fn close_note(
@@ -360,22 +378,27 @@ pub async fn close_note(
     Extension(profile): Extension<Profile>,
     Path(id): Path<i64>,
 ) -> Result<Json<serde_json::Value>> {
+    finish_note(&state, &profile, id).map(Json)
+}
+
+pub fn finish_note(state: &AppState, profile: &Profile, id: i64) -> Result<serde_json::Value> {
     if !state.db.close_note(&profile.id, id)? {
         return Err(Error::NotFound);
     }
-    Ok(Json(serde_json::json!({ "id": id, "closed": true })))
+    Ok(serde_json::json!({ "id": id, "closed": true }))
 }
 
-fn close(
+/// Close a reminder: spoken (`delivered`) or cancelled.
+pub fn close(
     state: &AppState,
     profile: &Profile,
     id: i64,
     delivered: bool,
-) -> Result<Json<serde_json::Value>> {
+) -> Result<serde_json::Value> {
     if !state.db.close_reminder(&profile.id, id, delivered)? {
         return Err(Error::NotFound);
     }
-    Ok(Json(serde_json::json!({ "id": id, "closed": true })))
+    Ok(serde_json::json!({ "id": id, "closed": true }))
 }
 
 #[derive(Debug, Serialize)]
